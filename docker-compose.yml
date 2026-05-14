@@ -1,0 +1,16 @@
+services:
+  iris-mcp:
+    build: .
+    stdin_open: true
+    tty: false
+    environment:
+      - IRIS_URL=${IRIS_URL}
+      - IRIS_API_KEY=${IRIS_API_KEY}
+      - IRIS_UA=${IRIS_UA:-iris-mcp/1.0 (+DFIR-IRIS)}
+      - IRIS_TZ=${IRIS_TZ:-America/Sao_Paulo}
+      - IRIS_RATE_LIMIT=${IRIS_RATE_LIMIT:-150}
+      - IRIS_TIMEOUT=${IRIS_TIMEOUT:-20}
+      - IRIS_INSECURE=${IRIS_INSECURE:-0}
+      - IRIS_PER_PAGE=${IRIS_PER_PAGE:-200}
+      - IRIS_LOOKUP_TTL=${IRIS_LOOKUP_TTL:-300}
+      - IRIS_MAX_PAGES=${IRIS_MAX_PAGES:-10}

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "iris": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-e", "IRIS_API_KEY",
+        "-e", "IRIS_URL",
+        "iris-mcp:dev"
+      ]
+    }
+  }
+}
