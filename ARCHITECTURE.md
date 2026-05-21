@@ -32,13 +32,13 @@ The curated tool set covers core SOC workflows without noise. Target: ~8–10 to
 
 ### 4. Hard Limits on Everything
 
-All list/search operations have server-enforced defaults and caps:
+All list/search operations have server-enforced caps:
 
-- `list_cases` default: 15 cases, last 30 days, state=open
-- `list_cases` max: 100 cases regardless of what the LLM requests
+- `list_cases` page size: 50 cases per page, no artificial total cap — iterate pages
+- `list_untreated_cases` max: 50 cases, fixed 48-hour window, Open state only
 - `search_ioc_global` max: 20 cases searched
 - `find_related_cases` max: 20 candidates scored, 10 returned
-- Pagination is capped at `IRIS_MAX_PAGES` (default: 10)
+- Fan-out pagination capped at `IRIS_MAX_PAGES` (default: 10)
 - The LLM controls none of these internal parameters
 
 The LLM can never dump hundreds of cases into context unchecked. These are code constraints, not prompt suggestions.
@@ -57,17 +57,25 @@ The IRIS API only accepts `YYYY-MM-DD` date params. The MCP server accepts full 
 
 Datetime fields returned by the API are naive UTC. The server localizes them to the configured timezone before returning results to the LLM.
 
-### 8. Normalization vs. Raw Fields
+Cases that fall outside the exact time window due to the day-granular API expansion are returned under `outside_time_range` with minimal detail (`case_id`, `case_name`, `open_date`) so the LLM understands why `count` may differ from the page size. If a page yields no in-range results the next page is fetched automatically until results are found or all pages are exhausted.
 
-**`list_cases`** returns raw API case dicts, localized but otherwise unmodified. The LLM chooses which fields to use. The API has evolved its response schema across IRIS versions; normalization is used internally (for filtering comparisons) but not imposed on the output.
+### 8. Output Size Discipline
 
-**`get_case` and `get_case_summary`** return normalized case objects with a consistent field schema (`case_id`, `case_name`, `customer`, `state`, `severity`, `owner`, `open_date`, etc.). Normalization handles IRIS API variations: Python repr strings, nested dicts, renamed fields across versions.
+List tools return the minimum fields needed for their use case:
 
-### 9. Fallback Endpoint Chains
+- **`list_cases`** returns raw API case dicts, localized. Full fidelity for general queries.
+- **`list_untreated_cases`** returns compact normalized dicts: `case_id`, `case_name`, `customer`, `severity`, `owner`, `classification`, `open_date` only. Heavy fields (description, modification history, SOC correlation ID, nested audit arrays) are stripped.
+- **`get_case` and `get_case_summary`** return normalized case objects with a consistent field schema. Used when full detail is needed for a specific case.
+
+### 9. API-Native Filtering
+
+`list_cases` filters map 1:1 to the IRIS `/manage/cases/filter` API params. All filtering is server-side — no client-side name matching. ID-based filters (`case_state_id`, `case_severity_id`, `case_owner_id`, `case_classification_id`, `case_customer_id`) require numeric IDs resolved via `get_reference_data`.
+
+### 10. Fallback Endpoint Chains
 
 IRIS has changed API paths across versions. Every tool tries multiple endpoint variants in order, stopping on the first success and ignoring 404s. The chains are modeled after the legacy iris-tools scripts. The LLM never sees this complexity.
 
-### 10. Consistent Identity
+### 11. Consistent Identity
 
 All requests carry a configurable `User-Agent` header (default: `iris-mcp/1.0 (+DFIR-IRIS)`). This mirrors the iris-tools pattern and makes server-side request logs readable.
 
@@ -84,7 +92,7 @@ All requests carry a configurable `User-Agent` header (default: `iris-mcp/1.0 (+
 | HTTP Client | `httpx` (async) |
 | Rate Limiting | asyncio sliding-window in `client.py` |
 | Caching | In-process TTL dict in `cache.py` |
-| Deployment | Docker, single container, stdio |
+| Deployment | Docker, multi-arch (amd64 + arm64), stdio |
 
 ### Directory Layout
 
@@ -94,9 +102,12 @@ mcp-iris/
 ├── docker-compose.yml
 ├── pyproject.toml
 ├── ARCHITECTURE.md             # this file
+├── .github/
+│   └── workflows/
+│       └── docker.yml          # CI/CD: build + push to ghcr.io on push to main
 └── src/
     └── iris_mcp/
-        ├── server.py           # MCP entry point, tool registration, filter/sort logic
+        ├── server.py           # MCP entry point, tool registration, output helpers
         ├── client.py           # HTTP client: auth, UA, rate limiting, pagination, fallback endpoints
         ├── filtering.py        # Client-side epoch filtering (hour-precise datetime)
         ├── cache.py            # TTL in-memory cache
@@ -107,15 +118,18 @@ mcp-iris/
 
 **`server.py`**
 - Registers all MCP tools via `@mcp.tool()`
-- Implements `_apply_case_filters()` — client-side filter logic for state, customer, severity, owner, tags, search
-- Implements `_localize_dt()`, `_localize_case()`, `_localize_raw_case()` — timezone conversion for API datetimes
-- Implements `_sort_cases_desc()` — newest-first ordering on raw case dicts
-- Enforces all hard limits (`_clamp()`)
+- `_localize_dt()`, `_localize_case()`, `_localize_raw_case()` — timezone conversion for API datetimes
+- `_sort_cases_desc()` — newest-first ordering on raw case dicts
+- `_minimal_case()` — extracts `case_id`, `case_name`, `open_date` for `outside_time_range` entries
+- `_compact_case()` — 7-field normalized output for `list_untreated_cases`
+- `_clamp()` — enforces hard limits on IOC/asset/search counts
+- `_OPEN_STATE_ID = 3` — hardcoded Open state ID for this IRIS instance
 
 **`client.py`**
 - `IrisClient`: wraps `httpx.AsyncClient`, injects auth + UA headers
 - `SlidingWindowRateLimiter`: tracks per-minute request timestamps, sleeps when at limit
-- `paginate_cases()`: loops pages of `/manage/cases/filter`, respects `max_pages` cap
+- `get_cases_page()`: fetches a single page of cases, returns `(entries, total_pages)`
+- `paginate_cases()`: multi-page fetch for fan-out tools (`search_ioc_global`, `find_related_cases`), respects `max_pages` cap
 - `try_endpoints()`: tries a list of paths, returns first 200, ignores 404s, raises on other errors
 - `extract_list()`: generic sub-resource list extractor for variable response shapes
 - `get_client()`: module-level singleton, initialized from env vars
@@ -151,10 +165,12 @@ All configuration is via environment variables. No config files.
 | `IRIS_TIMEOUT` | `20` | HTTP request timeout (seconds) |
 | `IRIS_INSECURE` | `0` | Set to `1` to skip TLS verification |
 | `IRIS_LOOKUP_TTL` | `300` | Seconds to cache reference data |
-| `IRIS_PER_PAGE` | `200` | Page size for paginated requests |
-| `IRIS_MAX_PAGES` | `10` | Max pages fetched per paginated request |
+| `IRIS_PER_PAGE` | `200` | Page size for `paginate_cases()` (fan-out tools only) |
+| `IRIS_MAX_PAGES` | `10` | Max pages fetched per `paginate_cases()` call |
 
-### Deployment
+> `IRIS_PER_PAGE` and `IRIS_MAX_PAGES` apply only to `paginate_cases()` used by `search_ioc_global` and `find_related_cases`. The `list_cases` and `list_untreated_cases` tools use a fixed page size of 50 via `get_cases_page()`.
+
+### Deployment — Local Dev
 
 MCP uses **stdio transport** — Claude Code launches the container and communicates over stdin/stdout. The container runs once per MCP session.
 
@@ -186,21 +202,51 @@ services:
 
 **Rebuilding:** `docker build -t iris-mcp:dev .` updates the image tag but does NOT update the running container. After a rebuild you must kill the existing container and reconnect via `/mcp` in Claude Code.
 
+### Deployment — Production (ghcr.io)
+
+The CI/CD pipeline (`.github/workflows/docker.yml`) builds and pushes a multi-arch image to GitHub Container Registry on every push to `main`:
+
+```
+ghcr.io/<owner>/mcp-iris:latest
+ghcr.io/<owner>/mcp-iris:<commit-sha>
+```
+
+To use the published image instead of building locally:
+
+```json
+// .mcp.json
+{
+  "mcpServers": {
+    "iris": {
+      "command": "docker",
+      "args": ["run", "--rm", "-i", "-e", "IRIS_URL", "-e", "IRIS_API_KEY", "ghcr.io/<owner>/mcp-iris:latest"]
+    }
+  }
+}
+```
+
 ---
 
 ## Tools (Phase 1 — Read Only)
 
+### `list_untreated_cases`
+
+Primary triage tool. Returns the 50 most recent Open cases from the last 48 hours.
+
+- **State:** always `Open` (state_id=3, hardcoded)
+- **Window:** last 48 hours to now; `start` can be overridden to narrow (e.g. since noon)
+- **Output:** compact 7-field objects — `case_id`, `case_name`, `customer`, `severity`, `owner`, `classification`, `open_date`
+- **Optional filters:** `case_customer_id`, `case_owner_id`, `case_severity_id`, `case_soc_id`
+
 ### `list_cases`
 
-Returns raw API case dicts (localized, unmodified) sorted by open date descending.
+General-purpose paginated case listing. 50 cases per page, sorted newest first.
 
-- **Default:** 15 most recent open cases opened today
-- **Hard limit:** 100 cases max, regardless of input
-- **Default time window:** today (start of day to now in local timezone)
-- **LLM controls:** `start`, `end`, `state`, `customer`, `severity`, `owner`, `tags`, `search`, `limit`
-- **Server controls:** page size, page cap, epoch filtering, sorting — LLM never touches these
-
-Filtering is client-side: the API query covers full UTC days, then the server filters by hour-precise epoch range. State/customer/severity/owner filtering is done against normalized field names internally but the raw API response is returned.
+- **Default:** all cases opened today (no state filter)
+- **Pagination:** `page` param; iterate until `has_more=false` for complete datasets
+- **Filters:** map 1:1 to IRIS API — `case_state_id`, `case_customer_id`, `case_severity_id`, `case_owner_id`, `case_opening_user_id`, `case_classification_id`, `case_name`, `case_description`, `case_soc_id`, `search`
+- **ID resolution:** use `get_reference_data` to resolve state/severity/user names to IDs
+- **`outside_time_range`:** cases on the first/last page that fall outside the hour-precise window, returned with minimal fields for transparency
 
 ### `get_case`
 
@@ -208,7 +254,7 @@ Full details of a single case, normalized to a consistent schema. Tries multiple
 
 ### `get_case_summary`
 
-Enriched one-shot view for case analysis. Fetches case detail, IOCs, assets, and tasks **in parallel** (concurrent httpx calls). Returns a combined object with task completion metrics (`done`/`total`/`percent`). This is the primary tool for starting to analyze a case.
+Enriched one-shot view for case analysis. Fetches case detail, IOCs, assets, and tasks **in parallel** (concurrent httpx calls). Returns a combined object with task completion metrics (`done`/`total`/`percent`). Use this when starting to analyze a specific case.
 
 ### `list_case_iocs`
 
@@ -224,7 +270,7 @@ Lists tasks for a case with completion metrics. Returns normalized task objects 
 
 ### `get_reference_data`
 
-Returns IRIS lookup tables (states, classifications, severities, users) from a TTL cache. Call this to resolve numeric IDs to human-readable names. Accepts optional `types` list to fetch a subset.
+Returns IRIS lookup tables (states, classifications, severities, users) from a TTL cache. Call this to resolve numeric IDs to human-readable names before using ID-based filters in `list_cases`. Accepts optional `types` list to fetch a subset.
 
 ### `search_ioc_global`
 
@@ -244,7 +290,7 @@ Multi-step orchestration the API cannot express. Max 20 candidates scored, 10 re
 
 - Not a 1:1 translation of IRIS API endpoints
 - Not exposing any POST/PUT/DELETE endpoints in Phase 1
-- Not allowing the LLM to control pagination, page size, or result limits beyond the exposed `limit` parameter
+- Not allowing the LLM to control page size, fan-out depth, or rate limits
 - Not a general HTTP proxy to IRIS
 
 ---
@@ -253,5 +299,5 @@ Multi-step orchestration the API cannot express. Max 20 candidates scored, 10 re
 
 - **Notes/timeline** endpoints not yet implemented — check IRIS API docs before adding `list_case_notes`
 - **Write operations** are deferred entirely to a future phase with explicit human-in-the-loop design
-- `modification_history` in `list_cases` output is a raw dict keyed by float epoch strings; the server computes a `modification_date` convenience field from the max epoch
 - `search_ioc_global` fan-out is bounded at 20 cases; for large deployments with many open cases this may miss matches beyond the first 20 returned by the date window query
+- `_OPEN_STATE_ID = 3` is hardcoded for this IRIS instance — installations with different state IDs must update this constant
