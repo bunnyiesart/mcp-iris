@@ -37,9 +37,9 @@ _MAX_PAGES = int(os.environ.get("IRIS_MAX_PAGES", "10"))
 
 _lookup_cache = TTLCache(_LOOKUP_TTL)
 
-MAX_LIMIT = 100
-DEFAULT_LIMIT = 15
+CASES_PER_PAGE = 50
 MAX_IOC_LIMIT = 500
+_OPEN_STATE_ID = 3  # "Open" state_id in this IRIS instance
 MAX_ASSET_LIMIT = 500
 MAX_SEARCH_CASES = 20
 
@@ -116,47 +116,34 @@ def _sort_cases_desc(cases: list[dict]) -> list[dict]:
     return sorted(cases, key=sort_key, reverse=True)
 
 
-def _apply_case_filters(
-    cases: list[dict],
-    state: Optional[str],
-    customer: Optional[str],
-    severity: Optional[str],
-    owner: Optional[str],
-    tags: Optional[list[str]],
-    search: Optional[str],
-) -> list[dict]:
-    result = []
-    for c in cases:
-        nc = normalize_case(c)
-        if state and not _ilike(nc.get("state") or "", state):
-            continue
-        if customer and not _icontains(nc.get("customer") or "", customer):
-            continue
-        if severity and not _ilike(nc.get("severity") or "", severity):
-            continue
-        if owner and not _icontains(nc.get("owner") or "", owner):
-            continue
-        if tags:
-            case_tags_lower = {t.lower() for t in nc.get("tags") or []}
-            if not any(t.lower() in case_tags_lower for t in tags):
-                continue
-        if search:
-            haystack = " ".join([
-                nc.get("case_name") or "",
-                nc.get("description") or "",
-            ]).lower()
-            if search.lower() not in haystack:
-                continue
-        result.append(_localize_raw_case(c))
-    return result
-
-
 def _ilike(val: str, pattern: str) -> bool:
     return val.lower() == pattern.lower()
 
 
 def _icontains(val: str, sub: str) -> bool:
     return sub.lower() in val.lower()
+
+
+def _minimal_case(case: dict) -> dict:
+    nc = normalize_case(case)
+    return {
+        "case_id": nc.get("case_id"),
+        "case_name": nc.get("case_name"),
+        "open_date": _localize_dt(nc.get("open_date")),
+    }
+
+
+def _compact_case(case: dict) -> dict:
+    nc = normalize_case(case)
+    return {
+        "case_id": nc.get("case_id"),
+        "case_name": nc.get("case_name"),
+        "customer": nc.get("customer"),
+        "severity": nc.get("severity"),
+        "owner": nc.get("owner"),
+        "classification": nc.get("classification"),
+        "open_date": _localize_dt(nc.get("open_date")),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -168,55 +155,155 @@ def _icontains(val: str, sub: str) -> bool:
 async def list_cases(
     start: Optional[str] = None,
     end: Optional[str] = None,
-    state: str = "open",
-    customer: Optional[str] = None,
-    severity: Optional[str] = None,
-    owner: Optional[str] = None,
-    tags: Optional[list[str]] = None,
+    case_state_id: Optional[int] = None,
+    case_customer_id: Optional[int] = None,
+    case_name: Optional[str] = None,
+    case_description: Optional[str] = None,
+    case_classification_id: Optional[int] = None,
+    case_owner_id: Optional[int] = None,
+    case_opening_user_id: Optional[int] = None,
+    case_severity_id: Optional[int] = None,
+    case_soc_id: Optional[str] = None,
     search: Optional[str] = None,
-    limit: int = DEFAULT_LIMIT,
+    page: int = 1,
 ) -> str:
     """
-    List IRIS cases matching optional filters. Returns cases sorted by open date descending.
+    List IRIS cases matching optional filters. Returns up to 50 cases per page sorted by open date
+    descending.
 
-    With no arguments: returns the 15 most recent open cases opened today.
+    With no arguments: returns the first page of all cases opened today.
+
+    Filters map 1:1 to the IRIS /manage/cases/filter API. ID-based filters require numeric IDs —
+    call get_reference_data to resolve names (states, severities, users) to IDs before filtering.
+
+    IMPORTANT — time-range filtering behaviour: The IRIS API accepts only day-granular date params
+    (YYYY-MM-DD). Cases are fetched for the full UTC day(s) covering the requested window, then
+    filtered client-side for hour precision. Cases outside your exact time window appear under
+    `outside_time_range` with minimal detail (case_id, case_name, open_date). If a page yields no
+    in-range results the next page is fetched automatically until results are found or all pages are
+    exhausted. For complete datasets (weekly reports, bulk triage) iterate pages until has_more=false.
 
     Args:
         start: Start of time window, ISO datetime or YYYY-MM-DD. Defaults to start of today.
         end: End of time window, ISO datetime or YYYY-MM-DD. Defaults to now.
-        state: Case state filter (e.g. 'open', 'closed'). Default: 'open'.
-        customer: Filter by customer name (substring match).
-        severity: Filter by severity name (e.g. 'high', 'critical').
-        owner: Filter by owner/analyst name (substring match).
-        tags: Filter cases that have any of these tags.
-        search: Substring search in case name and description.
-        limit: Max cases to return. Default 15, max 100.
+        case_state_id: Filter by case state ID. Use get_reference_data(types=["states"]) to resolve.
+        case_customer_id: Filter by customer ID.
+        case_name: Filter by case name (substring, case-insensitive).
+        case_description: Filter by case description (substring, case-insensitive).
+        case_classification_id: Filter by classification ID. Use get_reference_data(types=["classifications"]).
+        case_owner_id: Filter by case owner user ID. Use get_reference_data(types=["users"]) to resolve.
+        case_opening_user_id: Filter by the user who opened the case.
+        case_severity_id: Filter by severity ID. Use get_reference_data(types=["severities"]) to resolve.
+        case_soc_id: Filter by SOC alert ID (exact match).
+        search: Substring search in case name.
+        page: Page number to fetch. Default: 1.
     """
     tz = _tz()
-    limit = _clamp(limit, 1, MAX_LIMIT)
-
     now = _now_local()
     end_dt = parse_user_datetime(end, tz) if end else now
-    if start:
-        start_dt = parse_user_datetime(start, tz)
-    else:
-        # Default: start of today in user's timezone
-        start_dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_dt = parse_user_datetime(start, tz) if start else now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     api_start, api_end = api_date_range(start_dt, end_dt)
+    api_params: dict = {"start_open_date": api_start, "end_open_date": api_end, "sort": "desc"}
+
+    if case_state_id is not None:
+        api_params["case_state_id"] = case_state_id
+    if case_customer_id is not None:
+        api_params["case_customer_id"] = case_customer_id
+    if case_name is not None:
+        api_params["case_name"] = case_name
+    if case_description is not None:
+        api_params["case_description"] = case_description
+    if case_classification_id is not None:
+        api_params["case_classification_id"] = case_classification_id
+    if case_owner_id is not None:
+        api_params["case_owner_id"] = case_owner_id
+    if case_opening_user_id is not None:
+        api_params["case_opening_user_id"] = case_opening_user_id
+    if case_severity_id is not None:
+        api_params["case_severity_id"] = case_severity_id
+    if case_soc_id is not None:
+        api_params["case_soc_id"] = case_soc_id
+    if search is not None:
+        api_params["search[value]"] = search
+
     client = get_client()
+    current_page = page
+    entries: list[dict] = []
+    in_range_entries: list[dict] = []
+    total_pages = page
 
-    raw = await client.paginate_cases(
-        params={"start_open_date": api_start, "end_open_date": api_end, "sort": "desc"},
-        max_pages=_MAX_PAGES,
-    )
+    while True:
+        entries, total_pages = await client.get_cases_page(api_params, current_page, CASES_PER_PAGE)
+        in_range_entries = filter_cases_by_epoch(entries, start_dt, end_dt)
+        if in_range_entries or current_page >= total_pages:
+            break
+        current_page += 1
 
-    filtered = filter_cases_by_epoch(raw, start_dt, end_dt)
-    filtered = _apply_case_filters(filtered, state, customer, severity, owner, tags, search)
-    filtered = _sort_cases_desc(filtered)
-    filtered = filtered[:limit]
+    cases = _sort_cases_desc([_localize_raw_case(c) for c in in_range_entries])
+    in_range_ids = {id(c) for c in in_range_entries}
+    outside_time_range = [_minimal_case(c) for c in entries if id(c) not in in_range_ids]
 
-    return _json({"count": len(filtered), "cases": filtered})
+    return _json({
+        "page": current_page,
+        "total_pages": total_pages,
+        "has_more": current_page < total_pages,
+        "count": len(cases),
+        "cases": cases,
+        "outside_time_range": outside_time_range,
+    })
+
+
+@mcp.tool()
+async def list_untreated_cases(
+    start: Optional[str] = None,
+    case_customer_id: Optional[int] = None,
+    case_owner_id: Optional[int] = None,
+    case_severity_id: Optional[int] = None,
+    case_soc_id: Optional[str] = None,
+) -> str:
+    """
+    List the 50 most recent untreated (Open) cases for analyst triage, sorted newest first.
+
+    Use this as the primary tool to determine what needs attention next. Returns at most 50
+    cases in state "Open" (state_id=3). End is always now. Default start is 48 hours ago —
+    override start to narrow the window (e.g. "2026-05-20T12:00:00" for cases since noon).
+
+    Args:
+        start: Start of time window, ISO datetime or YYYY-MM-DD. Defaults to 48 hours ago.
+        case_customer_id: Filter by customer ID.
+        case_owner_id: Filter by case owner user ID. Use get_reference_data(types=["users"]) to resolve.
+        case_severity_id: Filter by severity ID. Use get_reference_data(types=["severities"]) to resolve.
+        case_soc_id: Filter by SOC alert ID (exact match).
+    """
+    tz = _tz()
+    now = _now_local()
+    start_dt = parse_user_datetime(start, tz) if start else now - timedelta(days=2)
+
+    api_start, api_end = api_date_range(start_dt, now)
+    api_params: dict = {
+        "start_open_date": api_start,
+        "end_open_date": api_end,
+        "sort": "desc",
+        "case_state_id": _OPEN_STATE_ID,
+    }
+
+    if case_customer_id is not None:
+        api_params["case_customer_id"] = case_customer_id
+    if case_owner_id is not None:
+        api_params["case_owner_id"] = case_owner_id
+    if case_severity_id is not None:
+        api_params["case_severity_id"] = case_severity_id
+    if case_soc_id is not None:
+        api_params["case_soc_id"] = case_soc_id
+
+    client = get_client()
+    entries, _ = await client.get_cases_page(api_params, page=1, per_page=CASES_PER_PAGE)
+    in_range_entries = filter_cases_by_epoch(entries, start_dt, now)
+
+    cases = [_compact_case(c) for c in _sort_cases_desc(list(in_range_entries))[:50]]
+
+    return _json({"count": len(cases), "cases": cases})
 
 
 @mcp.tool()

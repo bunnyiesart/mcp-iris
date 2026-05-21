@@ -83,6 +83,19 @@ class IrisClient:
                 raise
         raise last_exc
 
+    async def get_cases_page(
+        self,
+        params: dict,
+        page: int = 1,
+        per_page: int = 50,
+    ) -> tuple[list[dict], int]:
+        """Fetch a single page of cases. Returns (entries, total_pages)."""
+        p = {**params, "per_page": per_page, "page": page}
+        data = await self.get("/manage/cases/filter", p)
+        entries = _extract_case_entries(data)
+        total_pages = _extract_page_count(data, page, len(entries), per_page)
+        return entries, total_pages
+
     async def paginate_cases(
         self,
         params: dict,
