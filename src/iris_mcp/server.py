@@ -151,7 +151,7 @@ def _compact_case(case: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(name="iris_list_cases")
 async def list_cases(
     start: Optional[str] = None,
     end: Optional[str] = None,
@@ -254,7 +254,7 @@ async def list_cases(
     })
 
 
-@mcp.tool()
+@mcp.tool(name="iris_list_untreated_cases")
 async def list_untreated_cases(
     start: Optional[str] = None,
     case_customer_id: Optional[int] = None,
@@ -306,7 +306,7 @@ async def list_untreated_cases(
     return _json({"count": len(cases), "cases": cases})
 
 
-@mcp.tool()
+@mcp.tool(name="iris_get_case")
 async def get_case(case_id: int) -> str:
     """
     Get details of a single IRIS case by its numeric ID.
@@ -328,7 +328,7 @@ async def get_case(case_id: int) -> str:
     return _json(_localize_case(normalize_case(case)))
 
 
-@mcp.tool()
+@mcp.tool(name="iris_get_case_summary")
 async def get_case_summary(case_id: int) -> str:
     """
     Enriched case view: case details, IOCs, assets, and tasks fetched in parallel.
@@ -382,7 +382,7 @@ async def get_case_summary(case_id: int) -> str:
     })
 
 
-@mcp.tool()
+@mcp.tool(name="iris_list_case_iocs")
 async def list_case_iocs(
     case_id: int,
     ioc_type: Optional[str] = None,
@@ -412,7 +412,7 @@ async def list_case_iocs(
     return _json({"case_id": case_id, "count": min(len(iocs), limit), "iocs": iocs[:limit]})
 
 
-@mcp.tool()
+@mcp.tool(name="iris_list_case_assets")
 async def list_case_assets(case_id: int, limit: int = 100) -> str:
     """
     List assets associated with a case.
@@ -433,7 +433,7 @@ async def list_case_assets(case_id: int, limit: int = 100) -> str:
     return _json({"case_id": case_id, "count": len(assets), "assets": assets})
 
 
-@mcp.tool()
+@mcp.tool(name="iris_list_case_tasks")
 async def list_case_tasks(case_id: int) -> str:
     """
     List tasks and their completion status for a case.
@@ -453,7 +453,7 @@ async def list_case_tasks(case_id: int) -> str:
     return _json({"case_id": case_id, **metrics, "tasks": tasks})
 
 
-@mcp.tool()
+@mcp.tool(name="iris_get_reference_data")
 async def get_reference_data(types: Optional[list[str]] = None) -> str:
     """
     Return IRIS lookup tables: states, classifications, severities, users.
@@ -499,7 +499,7 @@ async def get_reference_data(types: Optional[list[str]] = None) -> str:
     return _json(result)
 
 
-@mcp.tool()
+@mcp.tool(name="iris_search_ioc_global")
 async def search_ioc_global(
     ioc_value: str,
     window_days: int = 30,
@@ -576,7 +576,7 @@ async def search_ioc_global(
     })
 
 
-@mcp.tool()
+@mcp.tool(name="iris_find_related_cases")
 async def find_related_cases(
     case_id: int,
     window_days: int = 30,
